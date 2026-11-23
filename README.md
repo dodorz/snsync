@@ -358,6 +358,19 @@ or is killed; the lock file itself can be left on disk.
   exactly as before. Run `snsync rename` to apply the naming rule to existing
   files without contacting the server (`--dry-run` previews it); it also updates
   the state file, so the next sync sees no renames.
+- Characters that are illegal in a file name (`/ \ : * ? " < > |`) are not
+  dropped but replaced by a full-width look-alike (`／ ＼ ： ＊ ？ ＂ ＜ ＞ ｜`),
+  so `Why? Because: yes/no` becomes `Why？ Because：yes／no` instead of a string of
+  spaces. A colon swallows the spaces that follow it (`Re: hello` → `Re：hello`)
+  because the full-width form already reads as spaced. Control characters have
+  no look-alike and become a separator. Names are trimmed of trailing dots and
+  spaces (Windows drops them silently), and Windows device names get a `_`
+  prefix — including the forms that a plain list misses, such as `NUL.md`,
+  `COM1.txt`, `LPT²` and `CONIN$`. A stem is capped at 80 characters / 200
+  bytes so a long CJK or emoji title still fits the 255-byte limit of the
+  common file systems; a title that has to be shortened is cut at the last
+  space or punctuation that fits and ends in `…`, so truncation is visible
+  instead of looking like the note's own name (`标题一，标题二，…`).
 - Extensions: a file that already exists keeps its own extension, whatever it
   is (`.md`, `.txt`, `.markdown`, …) — the extension plays no part in matching,
   renaming or uploading, so this only matters for files the sync creates. A
