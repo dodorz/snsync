@@ -21,6 +21,11 @@ type Rename struct {
 // (including a " (2)" uniquifier) is left alone, and so is the file's existing
 // extension: an existing file keeps being a .md, a .txt or whatever it is.
 //
+// Names are compared the way the local filesystem compares them, so a file whose
+// name only differs in case or Unicode composition is not renamed back and forth
+// forever, and two notes whose names would collide there get the " (2)"
+// uniquifier.
+//
 // Existing entries that are not part of the plan stay reserved, so a rename
 // never overwrites an unrelated file or directory.
 func PlanLocalRenames(dir string) ([]Rename, error) {
@@ -32,6 +37,7 @@ func PlanLocalRenames(dir string) ([]Rename, error) {
 		return nil, err
 	}
 	sort.Strings(names)
+	rules := ProbeNameRules(dir)
 
 	type item struct {
 		name  string
@@ -51,7 +57,10 @@ func PlanLocalRenames(dir string) ([]Rename, error) {
 			title = Title(body)
 		}
 		stem := Sanitize(title)
-		items = append(items, item{name: name, stem: stem, ext: filepath.Ext(name), match: stemOf(name) == stem})
+		ext := filepath.Ext(name)
+		match := rules.Key(stemOf(name)) == rules.Key(stem) ||
+			ResolvesToSameFile(dir, name, stem+ext)
+		items = append(items, item{name: name, stem: stem, ext: ext, match: match})
 	}
 
 	entries, err := os.ReadDir(dir)
@@ -60,27 +69,26 @@ func PlanLocalRenames(dir string) ([]Rename, error) {
 	}
 	taken := map[string]bool{}
 	for _, e := range entries {
-		taken[e.Name()] = true
+		taken[rules.Key(e.Name())] = true
 	}
 	// Names that are about to be vacated can be reused by other files, which
 	// makes swaps (a<->b) and chains (a->b, b->c) come out right.
 	for _, it := range items {
 		if !it.match {
-			delete(taken, it.name)
+			delete(taken, rules.Key(it.name))
 		}
 	}
 
-	used := map[string]bool{}
 	var out []Rename
 	for _, it := range items {
 		if it.match {
 			continue
 		}
 		name := it.stem + it.ext
-		for i := 2; taken[name] || used[name]; i++ {
+		for i := 2; taken[rules.Key(name)]; i++ {
 			name = it.stem + " (" + itoa(i) + ")" + it.ext
 		}
-		used[name] = true
+		taken[rules.Key(name)] = true
 		out = append(out, Rename{From: it.name, To: name})
 	}
 	return out, nil

@@ -371,6 +371,14 @@ or is killed; the lock file itself can be left on disk.
   common file systems; a title that has to be shortened is cut at the last
   space or punctuation that fits and ends in `…`, so truncation is visible
   instead of looking like the note's own name (`标题一，标题二，…`).
+- Names are compared the way the local filesystem compares them, which is what
+  keeps a sync from "renaming" a file forever or letting two notes overwrite
+  each other. Case is probed once per run (a case-insensitive mount such as
+  macOS or Windows treats `Notes.md` and `notes.md` as one file); Unicode
+  composition is delegated to the filesystem itself, so on macOS — which stores
+  names decomposed — a note titled `café` keeps the name it was given instead of
+  being rewritten on every pass. When two notes would end up as the same file,
+  the second gets the ` (2)` uniquifier.
 - Extensions: a file that already exists keeps its own extension, whatever it
   is (`.md`, `.txt`, `.markdown`, …) — the extension plays no part in matching,
   renaming or uploading, so this only matters for files the sync creates. A

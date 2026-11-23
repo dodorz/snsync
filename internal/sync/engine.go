@@ -32,6 +32,12 @@ type Engine struct {
 	// it a sync that would trash most of the account aborts before writing
 	// anything, so a moved/restored directory cannot wipe the remote side.
 	AllowMassDelete bool
+
+	// names holds the comparison rules of the local filesystem (case folding).
+	// It is probed once per run from LocalDir, so the sync matches what the
+	// filesystem itself considers one file.
+	names       NameRules
+	namesProbed bool
 }
 
 const (
@@ -151,6 +157,13 @@ func (e *Engine) Run(dryRun bool) error {
 	}
 
 	e.fullSync = e.shouldFullSync()
+	// Name comparison has to follow the filesystem the notes live on: a
+	// case-insensitive mount would otherwise let two notes overwrite each
+	// other.
+	if !e.namesProbed {
+		e.names = ProbeNameRules(e.cfg.LocalDir)
+		e.namesProbed = true
+	}
 	since := ""
 	if e.fullSync {
 		e.Log("full sync: fetching complete note index...")
@@ -907,24 +920,26 @@ func (e *Engine) assignFilenames(works map[string]*work) {
 		targets = append(targets, target{w, stem, ext})
 	}
 
-	taken := map[string]bool{}
+	taken := make(map[string]bool, len(targets))
 	// Pass 1: keep an existing name when its stem still matches.
 	for _, t := range targets {
-		if t.w.localFilename != "" && stemOf(t.w.localFilename) == t.stem {
+		if t.w.localFilename != "" && e.nameStemMatches(e.cfg.LocalDir, t.w.localFilename, t.stem) {
 			t.w.finalFilename = t.w.localFilename
-			taken[t.w.localFilename] = true
+			taken[e.names.Key(t.w.localFilename)] = true
 		}
 	}
-	// Pass 2: assign fresh unique names.
+	// Pass 2: assign fresh unique names. Uniqueness uses the filesystem's own
+	// comparison, so two notes whose names differ only by case do not overwrite
+	// each other on a case-insensitive filesystem.
 	for _, t := range targets {
 		if t.w.finalFilename != "" {
 			continue
 		}
 		name := t.stem + t.ext
-		for i := 2; taken[name]; i++ {
+		for i := 2; taken[e.names.Key(name)]; i++ {
 			name = t.stem + " (" + itoa(i) + ")" + t.ext
 		}
-		taken[name] = true
+		taken[e.names.Key(name)] = true
 		t.w.finalFilename = name
 	}
 }
@@ -1321,6 +1336,22 @@ func stemOf(filename string) string {
 		s = s[:len(s)-len(ext)]
 	}
 	return stemUniqRe.ReplaceAllString(s, "")
+}
+
+// nameStemMatches reports whether filename already carries stem as its name,
+// ignoring the extension and a " (2)" uniquifier.
+//
+// The comparison follows the local filesystem: a name that only differs in case
+// or in Unicode composition is that same file there, so it is kept as it is.
+// Without this a title the filesystem rewrites (macOS stores names decomposed)
+// would be "renamed" on every single pass.
+func (e *Engine) nameStemMatches(dir, filename, stem string) bool {
+	fileStem, ext := stemOf(filename), filepath.Ext(filename)
+	if e.names.Key(fileStem) == e.names.Key(stem) {
+		return true
+	}
+	candidate := stem + ext
+	return candidate != filename && ResolvesToSameFile(dir, filename, candidate)
 }
 
 func sortedIDs(works map[string]*work) []string {
