@@ -1271,3 +1271,109 @@ func TestTrackedFileKeepsUnusualExtension(t *testing.T) {
 		t.Fatalf("rename created a duplicate note: %d notes", len(h.srv.notes))
 	}
 }
+
+// A file copied from another sync directory carries a note id from the same
+// account. If that note still exists, the id makes the copy look like an edit
+// of it, and the push overwrites the remote body. The body being replaced must
+// stay recoverable, since a stale id can also point at a note this file never
+// held.
+func TestStaleNoteIDKeepsOverwrittenBody(t *testing.T) {
+	h := newHarness(t)
+	h.srv.put("deadbeefdeadbeefdeadbeefdeadbeef", simperium.Note{Content: "precious server body"})
+	h.write(t, "copied.md", "---\nsimplenote_id: deadbeefdeadbeefdeadbeefdeadbeef\n---\nstale local copy")
+	h.run(t)
+
+	if n := h.srv.notes["deadbeefdeadbeefdeadbeefdeadbeef"]; n.Content != "stale local copy" {
+		t.Fatalf("the adopted note was not updated: %q", n.Content)
+	}
+	trashed, err := os.ReadDir(h.cfg.TrashDir)
+	if err != nil {
+		t.Fatalf("read trash: %v", err)
+	}
+	if len(trashed) != 1 {
+		t.Fatalf("expected the replaced body in the trash, got %v", trashed)
+	}
+	got := h.read(t, filepath.Join(".trash", trashed[0].Name()))
+	if !strings.Contains(got, "precious server body") {
+		t.Fatalf("trash copy does not hold the replaced body: %q", got)
+	}
+}
+
+// A stale id whose note is gone from the account is not a problem: the file
+// becomes a new note and its front matter is rewritten.
+func TestStaleNoteIDUnknownRemotelyBecomesNewNote(t *testing.T) {
+	h := newHarness(t)
+	h.write(t, "copied.md", "---\nsimplenote_id: 0000000000000000000000000000dead\n---\nbody of a copied note")
+	h.run(t)
+
+	if len(h.srv.notes) != 1 || h.srv.pushes != 1 {
+		t.Fatalf("expected one new note, got %d notes / %d pushes", len(h.srv.notes), h.srv.pushes)
+	}
+	if st := h.stateByServerKey("0000000000000000000000000000dead"); st != nil {
+		t.Fatalf("the stale id was recorded in the state: %+v", st)
+	}
+	front, _ := store.SplitFrontMatter(store.Normalize(h.read(t, "body of a copied note.md")))
+	if got := store.FrontMatterID(front); got == "0000000000000000000000000000dead" || got == "" {
+		t.Fatalf("the stale id was not replaced: %q", got)
+	}
+}
+
+// A stale id whose note sits in the remote trash must not resurrect or touch
+// it: the file becomes a note of its own.
+func TestStaleNoteIDInRemoteTrashIsIgnored(t *testing.T) {
+	h := newHarness(t)
+	h.srv.put("deadbeefdeadbeefdeadbeefdeadbeef", simperium.Note{Content: "old body", Deleted: true})
+	h.write(t, "copied.md", "---\nsimplenote_id: deadbeefdeadbeefdeadbeefdeadbeef\n---\nnew local body")
+	h.run(t)
+
+	if n := h.srv.notes["deadbeefdeadbeefdeadbeefdeadbeef"]; !n.Deleted || n.Content != "old body" {
+		t.Fatalf("the trashed note was disturbed: %+v", n)
+	}
+	if len(h.srv.notes) != 2 {
+		t.Fatalf("expected a new note next to the trashed one, got %d", len(h.srv.notes))
+	}
+}
+
+// Copying the same file twice gives two notes, not one note overwritten by a
+// duplicate id.
+func TestStaleNoteIDDuplicatedLocally(t *testing.T) {
+	h := newHarness(t)
+	const body = "---\nsimplenote_id: deadbeefdeadbeefdeadbeefdeadbeef\n---\nsame body"
+	h.write(t, "copy1.md", body)
+	h.write(t, "copy2.md", body)
+	h.run(t)
+
+	if len(h.srv.notes) != 2 || h.srv.pushes != 2 {
+		t.Fatalf("expected two new notes, got %d notes / %d pushes", len(h.srv.notes), h.srv.pushes)
+	}
+	for id, n := range h.srv.notes {
+		if n.Deleted {
+			t.Fatalf("note %s was deleted", id)
+		}
+	}
+}
+
+// A tracked note that was hard-deleted on the server and whose file reappears
+// is not silently resurrected when its body is unchanged.
+func TestRestoredFileOfPurgedNoteIsTrashed(t *testing.T) {
+	h := newHarness(t)
+	h.srv.put("a", simperium.Note{Content: "purged body", SystemTags: []string{"markdown"}})
+	h.run(t)
+
+	if err := os.Remove(filepath.Join(h.dir, "purged body.md")); err != nil {
+		t.Fatal(err)
+	}
+	h.srv.mu.Lock()
+	delete(h.srv.notes, "a")
+	h.srv.mu.Unlock()
+
+	h.write(t, "restored.md", "---\nsimplenote_id: a\n---\npurged body")
+	h.runFull(t)
+
+	if len(h.srv.notes) != 0 || h.srv.pushes != 0 {
+		t.Fatalf("expected no resurrection, got %d notes / %d pushes", len(h.srv.notes), h.srv.pushes)
+	}
+	if files, _ := store.ListNotes(h.dir); len(files) != 0 {
+		t.Fatalf("the restored file should have been moved to the trash: %v", files)
+	}
+}

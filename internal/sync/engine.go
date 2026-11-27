@@ -109,9 +109,12 @@ type work struct {
 	// content we do not have (incremental tombstones).
 	preserveBase bool
 	// inferredRename marks a rename that was guessed (only one file and one
-	// note were left over) rather than proven by note id or content. The body
-	// that is about to be overwritten is copied into the trash first, so a
-	// wrong guess costs a stray file instead of the note's content.
+	// note were left over) rather than proven by note id or content. It is also
+	// set when a file was adopted by its note id but its body differs from the
+	// note's, which happens with an id copied from another sync directory. In
+	// both cases the body that is about to be overwritten is copied into the
+	// trash first, so a wrong guess costs a stray file instead of the note's
+	// content.
 	inferredRename bool
 }
 
@@ -548,6 +551,12 @@ func (e *Engine) adoptRemote(works map[string]*work, remoteByID map[string]simpe
 		localFilename:    f.name,
 		localExt:         f.ext,
 	}
+	// The base is the remote content, so an edited local copy is pushed as an
+	// update. That overwrites the remote body, and the id says it is the same
+	// note, but a stale id (a file copied from another sync directory) can
+	// point at a note whose body this file never contained. Keep the remote
+	// body in the trash in that case, exactly as an inferred rename does.
+	w.inferredRename = f.hash != w.st.BaseHash
 	works[remoteID] = w
 	e.Log("adopt  %s (existing note %s)", f.name, remoteID)
 	return w
@@ -1185,7 +1194,8 @@ func (e *Engine) applyRemote(works map[string]*work, ids []string, dryRun bool) 
 }
 
 // keepOverwrittenBody copies the server version into the local trash before an
-// inferred rename overwrites it. See work.inferredRename.
+// inferred rename or a stale-id adoption overwrites it. See
+// work.inferredRename.
 func (e *Engine) keepOverwrittenBody(w *work) error {
 	if !w.inferredRename {
 		return nil
@@ -1210,7 +1220,7 @@ func (e *Engine) keepOverwrittenBody(w *work) error {
 	if err != nil {
 		return err
 	}
-	e.Log("trash  %s (previous version of an inferred rename)", filepath.Base(dest))
+	e.Log("trash  %s (previous version of an adopted note)", filepath.Base(dest))
 	return nil
 }
 

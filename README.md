@@ -352,8 +352,14 @@ or is killed; the lock file itself can be left on disk.
   an identical body, and — when exactly one file and one note are left
   unaccounted for — by a plain one-to-one pairing that also covers a rename
   combined with an edit in the same step. Only that last step is a guess, so the
-  body it overwrites is copied into `.trash/` first. When the guess is not safe
-  to make (several notes lost their file at once) nothing is invented: the
+  body it overwrites is copied into `.trash/` first. The same safety net covers
+  a stale `simplenote_id`: a file copied from another sync directory carries an
+  id from the same account, and if that note still exists the file is adopted as
+  an edit of it — the note's body is copied into `.trash/` before it is
+  overwritten, because a copied id can point at a note this file never held. An
+  id that names no live note (unknown, or sitting in Simplenote's trash) is
+  simply ignored and the file becomes a note of its own. When the guess is not
+  safe to make (several notes lost their file at once) nothing is invented: the
   missing notes go to Simplenote's trash and the new file becomes a new note,
   exactly as before. Run `snsync rename` to apply the naming rule to existing
   files without contacting the server (`--dry-run` previews it); it also updates
