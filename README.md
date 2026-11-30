@@ -18,6 +18,37 @@ script or version-control workflow can read and write it.
 
 ## Install
 
+### With Homebrew (macOS / Linux)
+
+`snsync` is available from the [dodorz/tap](https://github.com/dodorz/homebrew-tap)
+tap, which installs the prebuilt release binary for your platform:
+
+```sh
+brew install dodorz/tap/snsync
+```
+
+Homebrew ≥ 6 only loads non-official taps after you have trusted them. A fully
+qualified name like the one above trusts just that formula; the two-step form is
+equivalent:
+
+```sh
+brew tap dodorz/tap
+brew trust --formula dodorz/tap/snsync
+brew install snsync
+```
+
+Update it (and check for updates) through Homebrew rather than `snsync upgrade`,
+which would replace the Homebrew-managed binary in the Cellar:
+
+```sh
+brew upgrade snsync          # install a newer release
+brew outdated snsync         # is one available?
+```
+
+Uninstall with `brew uninstall snsync`, then `brew untap dodorz/tap` if you no
+longer want the tap. Your config (`~/.config/snsync/config.json`) and synced
+notes are left alone.
+
 ### Download a release
 
 Prebuilt binaries for Linux and macOS (amd64 + arm64) are attached to every
@@ -75,6 +106,10 @@ SN_UPDATE_API=https://github.example/api/v3 SN_UPDATE_REPO=me/snsync snsync upda
 A self-built binary reports `dev`; `upgrade` still lets you install a
 release, which is a convenient way to switch from a local build to a published
 one.
+
+If `snsync` was installed with Homebrew, skip `snsync upgrade` and use
+`brew upgrade snsync` instead — replacing the Cellar binary behind Homebrew's
+back leaves Homebrew out of sync with what is installed.
 
 ### From source
 
