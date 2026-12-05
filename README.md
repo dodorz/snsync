@@ -58,14 +58,14 @@ same contents is published next to it for `snsync upgrade`):
 
 ```sh
 # Linux / macOS
-VERSION=0.2.0
+VERSION=0.2.3
 curl -L -o snsync "https://github.com/dodorz/snsync/releases/download/$VERSION/snsync-$VERSION-linux-amd64"
 chmod +x snsync
 ```
 
 ```powershell
 # Windows
-$VERSION = '0.2.0'
+$VERSION = '0.2.3'
 curl.exe -L -o snsync.7z "https://github.com/dodorz/snsync/releases/download/$VERSION/snsync-$VERSION-windows-amd64.7z"
 7z x snsync.7z
 ```
@@ -141,7 +141,7 @@ binaries for Linux, macOS and Windows (amd64 + arm64), writes a
 `checksums.txt`, and attaches everything to the GitHub Release for that tag.
 
 ```sh
-git tag 0.2.0 && git push origin 0.2.0
+git tag 0.2.3 && git push origin 0.2.3
 ```
 
 ## Usage
@@ -420,16 +420,27 @@ or is killed; the lock file itself can be left on disk.
   names decomposed — a note titled `café` keeps the name it was given instead of
   being rewritten on every pass. When two notes would end up as the same file,
   the second gets the ` (2)` uniquifier.
-- Extensions: a file that already exists keeps its own extension, whatever it
-  is (`.md`, `.txt`, `.markdown`, …) — the extension plays no part in matching,
-  renaming or uploading, so this only matters for files the sync creates. A
-  note pulled for the first time becomes `… .md` when the server marks it with
-  its `markdown` system tag (as the Simplenote app does for markdown notes) and
-  `… .txt` otherwise. Uploading ignores the extension: a local `.txt` file is
-  pushed like any other note. When scanning the directory for new files, note
-  files are the ones with a `.md`, `.markdown` or `.txt` extension; a file the
-  state file already tracks is read by its recorded name whatever its
-  extension.
+- Format: a note is either markdown or plain text, and both sides record it — the
+  local file as its extension, Simplenote as its `markdown` system tag. The two
+  are kept in step:
+  - a **new** file becomes a markdown note when it is named `.md` (or
+    `.markdown`) and a plain text note when it is named `.txt`;
+  - a note **pulled for the first time** gets `.md` when the server marks it
+    with the `markdown` system tag (as the Simplenote app does for markdown
+    notes) and `.txt` otherwise;
+  - **renaming a file** from `.txt` to `.md` (or back) changes the note's format
+    on the server, and a **markdown tag change** on the server renames the local
+    file to the matching extension. Renaming to any other extension (or a name
+    the sync does not interpret, e.g. `.org`) changes nothing: the extension
+    only means something when it is `.md`, `.markdown` or `.txt`.
+
+  A file that already exists otherwise keeps its own extension, and the sync
+  never rewrites an existing name just to "fix" it: files written before the
+  format was kept in step (a `.txt` file on a markdown note, or the other way
+  round) are left exactly as they are until one side actually changes. When
+  scanning the directory for new files, note files are the ones with a `.md`,
+  `.markdown` or `.txt` extension; a file the state file already tracks is read
+  by its recorded name whatever its extension.
 - `snsync` records which Simplenote note each file belongs to in the front
   matter:
 
@@ -465,8 +476,8 @@ or is killed; the lock file itself can be left on disk.
 
   A missing key means `false`, so deleting the line (or setting it to `false`)
   unpins on the next sync. This is YAML-only: files with `+++` (TOML) front
-  matter keep the server's pin. The `markdown` system tag is kept only in the
-  state file; it decides the extension of pulled notes (see above).
+  matter keep the server's pin. The `markdown` system tag is mirrored in the
+  state file and kept in step with the file's extension (see above).
 - A file that declares its own `title` keeps that name:
 
   ```yaml

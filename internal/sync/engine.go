@@ -81,23 +81,37 @@ type work struct {
 	localHash        string
 	localFilename    string
 	// localExt is the file extension (with the dot) of the file this note is
-	// linked to, if any. An existing local file keeps its own extension, so
-	// only notes without one get an extension picked from the server's
-	// "markdown" system tag.
+	// linked to, if any. A tracked note remembers it even while its file is
+	// gone, so a note restored from the server comes back under the name it had.
 	localExt string
+	// localFormatKnown says the extension of a tracked note reflects the note's
+	// format for sure: the file was read on this pass, or it was linked when it
+	// was created by this version. For a file restored from the state file
+	// alone it is false, so a legacy naming that disagrees with the server tag
+	// is not "corrected" on a note whose file merely has to be recreated.
+	localFormatKnown bool
 	// decision
 	finalContent    string
 	finalTags       []string
 	finalSystemTags []string
-	finalDeleted    bool
-	finalFilename   string
-	isConflict      bool // this note detected a conflict
-	conflictCopy    bool // this work is the generated conflict copy
-	writeLocal      bool
-	trashLocal      bool
-	createRemote    bool
-	updateRemote    bool
-	pushedDelete    bool
+	finalFormat     string // formatMarkdown or formatText, see format.go
+	// lastRemoteFormat is the format the server recorded at the last sync (the
+	// "markdown" system tag in the state file), or "" for a brand new note. It
+	// keeps a conflict copy in the format the note had before the conflict.
+	lastRemoteFormat string
+	// finalFormatChange forces the local file to be renamed to the extension of
+	// finalFormat, because the note's format changed on the server while the
+	// file kept its name.
+	finalFormatChange bool
+	finalDeleted      bool
+	finalFilename     string
+	isConflict        bool // this note detected a conflict
+	conflictCopy      bool // this work is the generated conflict copy
+	writeLocal        bool
+	trashLocal        bool
+	createRemote      bool
+	updateRemote      bool
+	pushedDelete      bool
 
 	// remoteUnknown marks a tracked note that was not part of an incremental
 	// index response, so its server state is assumed unchanged.
@@ -143,6 +157,11 @@ type localFile struct {
 	pinnedKnown bool
 	hash        string
 	id          string // front matter note id, empty when absent
+	// formatKnown says the extension is a recognised note extension (.md,
+	// .markdown or .txt), so it can declare the note's format. A file dropped in
+	// with another extension is still synced, but its name says nothing about
+	// the format and the server's tag wins.
+	formatKnown bool
 }
 
 // Run executes one full sync pass. When dryRun is set nothing is written.
@@ -298,6 +317,7 @@ func (e *Engine) buildWorks(remoteByID map[string]simperium.RemoteNote) map[stri
 		w.localContent = body
 		w.localHash = store.HashContent(body)
 		w.localFilename = w.st.Filename
+		w.localFormatKnown = true
 	}
 
 	// Files on disk that no tracked note claims: manual renames or brand new
@@ -368,7 +388,7 @@ func (e *Engine) buildWorks(remoteByID map[string]simperium.RemoteNote) map[stri
 		tags, tagsSet := store.FrontMatterTags(front)
 		pinned, pinnedOK := store.FrontMatterPinned(front)
 		strays = append(strays, &localFile{
-			name: name, ext: filepath.Ext(name), front: front, body: body,
+			name: name, ext: filepath.Ext(name), formatKnown: store.IsNoteName(name), front: front, body: body,
 			title: title, titleSet: titleSet,
 			tags: tags, tagsSet: tagsSet,
 			pinned: pinned, pinnedKnown: !strings.HasPrefix(front, "+++") && (pinnedOK || e.st.PinnedInFile),
@@ -475,6 +495,7 @@ func (e *Engine) buildWorks(remoteByID map[string]simperium.RemoteNote) map[stri
 			localHash:        f.hash,
 			localFilename:    f.name,
 			localExt:         f.ext,
+			localFormatKnown: f.formatKnown,
 		}
 	}
 
@@ -517,6 +538,7 @@ func (e *Engine) adoptRename(w *work, f *localFile, how string) {
 	w.localHash = f.hash
 	w.localFilename = f.name
 	w.localExt = f.ext
+	w.localFormatKnown = f.formatKnown
 	e.Log("adopt  %s -> %s (%s)", f.name, w.st.Filename, how)
 }
 
@@ -550,6 +572,7 @@ func (e *Engine) adoptRemote(works map[string]*work, remoteByID map[string]simpe
 		localHash:        f.hash,
 		localFilename:    f.name,
 		localExt:         f.ext,
+		localFormatKnown: f.formatKnown,
 	}
 	// The base is the remote content, so an edited local copy is pushed as an
 	// update. That overwrites the remote body, and the id says it is the same
@@ -587,19 +610,27 @@ func (e *Engine) decide(w *work) {
 			w.finalContent = w.remote.Note.Content
 			return
 		}
-		w.finalContent = w.remote.Note.Content
-		w.finalTags = w.remote.Note.Tags
-		w.finalSystemTags = w.remote.Note.SystemTags
-		w.writeLocal = true
+		w.pull()
+		w.syncFormatTags()
 		return
 	}
 
 	hasBase := w.st.ServerKey != ""
+	// The two sides record the note's format separately: the local file as its
+	// extension, the server as the "markdown" system tag. They can disagree in
+	// files written before they were kept in step; while both keep their
+	// last-synced value nothing is renamed, so those files are left alone.
+	lastLocal := formatOfExt(filepath.Ext(w.st.Filename))
+	lastRemote := formatFromSystemTags(w.st.SystemTags)
+	localFormat, localFormatDeclared := w.localFormatChange(lastLocal)
+	localFormatChanged := localFormatDeclared && localFormat != lastLocal
+	remoteFmt := remoteFormat(w.remote)
+	remoteFormatChanged := remoteFmt != "" && remoteFmt != lastRemote
 
 	// Incremental sync: the server state of this tracked note is unknown but
 	// assumed unchanged, so only local edits are acted on.
 	if w.remoteUnknown {
-		w.decideLocalOnly()
+		w.decideLocalOnly(localFormat, localFormatChanged, lastRemote)
 		return
 	}
 
@@ -611,13 +642,14 @@ func (e *Engine) decide(w *work) {
 		}
 		w.finalContent = w.localContent
 		w.finalTags = w.tags()
-		w.finalSystemTags = w.withLocalPin(w.st.SystemTags)
+		w.finalFormat = chooseFormat(localFormat, lastRemote)
+		w.finalSystemTags = setFormat(w.withLocalPin(w.st.SystemTags), w.finalFormat)
 		w.createRemote = true
 		return
 	}
 
 	localContentChanged := w.localExists && w.localHash != baseHash
-	localChanged := localContentChanged || w.tagsChanged() || w.pinnedChanged()
+	localChanged := localContentChanged || w.tagsChanged() || w.pinnedChanged() || localFormatChanged
 	localDeleted := !w.localExists
 	remoteContentChanged := w.remoteExists && !remoteDeleted && remoteHash != baseHash
 	remoteMetaChanged := w.remoteExists &&
@@ -626,26 +658,48 @@ func (e *Engine) decide(w *work) {
 	remoteFlagChanged := w.remoteExists && w.remote.Note.Deleted != w.st.Deleted
 	remoteChanged := remoteContentChanged || remoteMetaChanged || remoteFlagChanged
 
+	// bothFormat is the format a note ends up with when both sides changed it:
+	// the local rename wins, then the server's new tag, then the last-synced
+	// one (which keeps a legacy disagreement as it is).
+	bothFormat := func() string {
+		switch {
+		case localFormatChanged:
+			return localFormat
+		case remoteFormatChanged:
+			return remoteFmt
+		}
+		return lastRemote
+	}
+
 	switch {
 	case w.remoteExists && !remoteDeleted:
 		switch {
 		case !localDeleted && !localChanged && !remoteChanged:
 			w.finalContent = w.localContent
 			w.finalTags = w.st.Tags
+			w.finalFormat = lastRemote
 			w.finalSystemTags = w.st.SystemTags
 		case !localDeleted && !localChanged && remoteChanged:
 			w.pull()
 		case !localDeleted && localChanged && !remoteChanged:
-			w.pushLocal()
+			w.pushLocal(localFormat, localFormatChanged, lastRemote)
 		case !localDeleted && localChanged && remoteChanged:
 			switch {
 			case w.localHash == remoteHash:
-				w.pull()
+				// The content agrees; only metadata (and maybe the format)
+				// differs, so adopt the remote metadata and let a local rename
+				// override the server's format.
+				w.finalContent = w.localContent
+				w.finalTags = w.remote.Note.Tags
+				w.finalFormat = bothFormat()
+				w.finalSystemTags = w.remote.Note.SystemTags
+				w.writeLocal = true
 			case !localContentChanged:
-				// Only the local tags changed; keep the remote content and
-				// merge the tags before pushing them back.
+				// Only the local tags and format changed; keep the remote
+				// content and merge the tags before pushing them back.
 				w.finalContent = w.remote.Note.Content
 				w.finalTags = mergeTags(w.tags(), w.remote.Note.Tags)
+				w.finalFormat = bothFormat()
 				w.finalSystemTags = w.withLocalPin(w.remote.Note.SystemTags)
 				w.writeLocal = true
 				w.updateRemote = true
@@ -654,6 +708,7 @@ func (e *Engine) decide(w *work) {
 				// merge the tags before pushing them back.
 				w.finalContent = w.localContent
 				w.finalTags = mergeTags(w.tags(), w.remote.Note.Tags)
+				w.finalFormat = bothFormat()
 				w.finalSystemTags = w.withLocalPin(w.remote.Note.SystemTags)
 				w.updateRemote = true
 			default:
@@ -682,6 +737,7 @@ func (e *Engine) decide(w *work) {
 			// Edited locally after remote deletion: keep it as a new note.
 			w.finalContent = w.localContent
 			w.finalTags = w.tags()
+			w.finalFormat = chooseFormat(localFormat, lastRemote)
 			w.finalSystemTags = w.withLocalPin(w.st.SystemTags)
 			w.createRemote = true
 		default:
@@ -696,6 +752,7 @@ func (e *Engine) decide(w *work) {
 			case localChanged:
 				w.finalContent = w.localContent
 				w.finalTags = w.tags()
+				w.finalFormat = chooseFormat(localFormat, lastRemote)
 				w.finalSystemTags = w.withLocalPin(w.st.SystemTags)
 				w.createRemote = true
 			default:
@@ -707,25 +764,127 @@ func (e *Engine) decide(w *work) {
 		} else {
 			w.finalContent = w.localContent
 			w.finalTags = w.tags()
+			w.finalFormat = chooseFormat(localFormat, lastRemote)
 			w.finalSystemTags = w.withLocalPin(w.st.SystemTags)
 			w.createRemote = true
 		}
 	}
+	w.syncFormatTags()
+	if w.finalDeleted {
+		return
+	}
+	// Give an existing local file the matching extension when the format was
+	// decided in this pass, on either side. A legacy file whose old name and old
+	// tag disagreed is not touched: nothing changed, so nothing is renamed.
+	if localFormatChanged || remoteFormatChanged {
+		w.planFormatRename()
+	}
+	// When both sides changed the metadata but the body already agreed, the
+	// pass only writes the file. The server must still learn the format that
+	// was settled on, or the next pass would see the tag differently again.
+	if w.remoteExists && !remoteDeleted && !w.createRemote && !w.updateRemote &&
+		!equalStrings(w.finalSystemTags, w.remote.Note.SystemTags) {
+		w.updateRemote = true
+	}
 }
 
+// localFormatChange reports the format the local file declares and whether it
+// was chosen in this pass.
+//
+// The extension only starts to steer the format when the file is new or was
+// renamed: a file that still carries the name it was linked with keeps the
+// format it was synced with, so an old file whose extension disagrees with the
+// server tag is left alone until one side actually changes. A file adopted
+// without a recorded name (lost state) counts as unchanged for the same reason.
+//
+// An extension the sync does not interpret (.markdown is read as markdown, but
+// e.g. .org is not) says nothing about the format.
+func (w *work) localFormatChange(lastLocalFormat string) (format string, declared bool) {
+	if !w.localFormatKnown {
+		return formatOther, false
+	}
+	format = formatOfExt(w.localExt)
+	if format == "" || format == formatOther {
+		return formatOther, false
+	}
+	if format == lastLocalFormat {
+		// Still the file's last-synced name: nothing was chosen now.
+		return format, false
+	}
+	if w.st != nil && w.st.ServerKey != "" {
+		// An existing file was last seen under the same name, so its
+		// extension did not change on disk.
+		if w.st.Filename == "" || w.localFilename == w.st.Filename {
+			return format, false
+		}
+	}
+	return format, true
+}
+
+// chooseFormat picks the format of a note the user edited locally: the one
+// declared by a new or renamed file, otherwise the one the server last
+// declared. formatOther (an unknown extension) falls back to the server's.
+func chooseFormat(localFormat, lastRemoteFormat string) string {
+	if localFormat == "" || localFormat == formatOther {
+		return lastRemoteFormat
+	}
+	return localFormat
+}
+
+// pull adopts the remote version of a note.
 func (w *work) pull() {
 	if !w.remoteExists {
 		return
 	}
 	w.finalContent = w.remote.Note.Content
 	w.finalTags = w.remote.Note.Tags
+	w.finalFormat = formatFromSystemTags(w.remote.Note.SystemTags)
 	w.finalSystemTags = w.remote.Note.SystemTags
 	w.writeLocal = true
 }
 
-func (w *work) pushLocal() {
+// syncFormatTags keeps the server's "markdown" tag in step with the format the
+// note ends up in, so both sides describe the same kind of note. A note that is
+// deleted keeps the tags it was trashed with.
+func (w *work) syncFormatTags() {
+	if w.finalDeleted {
+		return
+	}
+	w.finalSystemTags = setFormat(w.finalSystemTags, w.finalFormat)
+}
+
+// planFormatRename makes an existing local file take the extension of
+// finalFormat, because the note's format changed while the file kept its name.
+// It is only called for a change decided in the current pass, so a legacy file
+// whose name and tag disagree is left alone. A file whose extension is not one
+// the sync interprets keeps it.
+func (w *work) planFormatRename() {
+	switch {
+	case w.finalFormat == "" || w.finalFormat == formatOther:
+		return
+	case w.localFilename == "" && w.localExt == "":
+		// No file yet: assignFilenames picks the extension.
+		return
+	case w.localExt != "" && formatOfExt(w.localExt) != formatMarkdown && formatOfExt(w.localExt) != formatText:
+		// The file's extension is not one the sync interprets (e.g. .org), so
+		// it is not the sync's business to convert it.
+		return
+	case formatOfExt(w.localExt) == w.finalFormat:
+		// Already in the right format.
+		return
+	}
+	w.finalFormatChange = true
+}
+
+// pushLocal pushes the local version of a note. lastRemoteFormat is the format
+// the server declared at the last sync; a renamed file overrides it.
+func (w *work) pushLocal(localFormat string, localFormatChanged bool, lastRemoteFormat string) {
 	w.finalContent = w.localContent
 	w.finalTags = w.tags()
+	w.finalFormat = lastRemoteFormat
+	if localFormatChanged {
+		w.finalFormat = localFormat
+	}
 	w.finalSystemTags = w.withLocalPin(w.st.SystemTags)
 	w.updateRemote = true
 }
@@ -824,21 +983,26 @@ func mergeTags(a, b []string) []string {
 }
 
 // decideLocalOnly reconciles a tracked note whose server state was not part of
-// an incremental index response, so only local changes are considered.
-func (w *work) decideLocalOnly() {
+// an incremental index response, so only local changes are considered. It ends
+// with the same format normalisation as decide, because it returns to it early.
+func (w *work) decideLocalOnly(localFormat string, localFormatChanged bool, lastRemoteFormat string) {
+	defer w.syncFormatTags()
+
 	switch {
 	case w.localExists && w.st.Deleted:
 		// Remote is still trashed but a local file exists again: re-create it.
 		w.finalContent = w.localContent
 		w.finalTags = w.tags()
+		w.finalFormat = chooseFormat(localFormat, lastRemoteFormat)
 		w.finalSystemTags = w.withLocalPin(w.st.SystemTags)
 		w.createRemote = true
-	case w.localExists && (w.localHash != w.st.BaseHash || w.tagsChanged() || w.pinnedChanged()):
-		w.pushLocal()
+	case w.localExists && (w.localHash != w.st.BaseHash || w.tagsChanged() || w.pinnedChanged() || localFormatChanged):
+		w.pushLocal(localFormat, localFormatChanged, lastRemoteFormat)
 	case w.localExists:
 		// Unchanged; keep the file and the recorded base hash.
 		w.finalContent = w.localContent
 		w.finalTags = w.tags()
+		w.finalFormat = lastRemoteFormat
 		w.finalSystemTags = w.withLocalPin(w.st.SystemTags)
 		w.preserveBase = true
 	default:
@@ -863,6 +1027,9 @@ func (e *Engine) addConflictCopies(works map[string]*work) {
 	}
 	for _, w := range conflicts {
 		id := "local:" + localHex(8)
+		// The conflict is about the body, not the kind of note: the local copy
+		// keeps the format the note had before the conflict.
+		format := formatFromSystemTags(w.st.SystemTags)
 		cw := &work{
 			id:               id,
 			st:               &store.NoteState{ID: id},
@@ -876,11 +1043,15 @@ func (e *Engine) addConflictCopies(works map[string]*work) {
 			localPinnedKnown: w.localPinnedKnown,
 			localContent:     w.localContent,
 			localHash:        w.localHash,
-			finalContent:     w.localContent,
-			finalTags:        w.tags(),
-			finalSystemTags:  w.withLocalPin(w.st.SystemTags),
-			conflictCopy:     true,
-			createRemote:     true,
+			// The local version keeps the format the note had before the
+			// conflict: the conflict itself is about the body, not the kind of
+			// note. It is pushed as a new note of that format.
+			finalFormat:     format,
+			finalContent:    w.localContent,
+			finalTags:       w.tags(),
+			finalSystemTags: setFormat(w.withLocalPin(w.st.SystemTags), format),
+			conflictCopy:    true,
+			createRemote:    true,
 		}
 		e.Log("conflict on %q: keeping local copy", w.st.Filename)
 		works[id] = cw
@@ -901,11 +1072,13 @@ func (w *work) filenameTitle() string {
 
 // assignFilenames gives every note that stays on disk its file name.
 //
-// A note that is already linked to a local file keeps that file's extension
-// (".md", ".txt" or anything else the user chose): how a file happens to be
-// named locally is not the sync's business. A note that is about to be created
-// gets ".md" when the server marks it as markdown (the "markdown" system tag)
-// and ".txt" otherwise.
+// A note that is already linked to a local file normally keeps that file's
+// extension (".md", ".txt" or anything else the user chose): how a file happens
+// to be named locally is not the sync's business. The extension instead follows
+// the note's format when the file is new (".md" for a markdown note, ".txt"
+// otherwise) or when the format changed in this pass — a new or renamed file
+// declares it locally, a remote "markdown" tag change declares it on the server
+// (see planFormatRename).
 func (e *Engine) assignFilenames(works map[string]*work) {
 	type target struct {
 		w    *work
@@ -923,8 +1096,12 @@ func (e *Engine) assignFilenames(works map[string]*work) {
 			stem += " (conflict)"
 		}
 		ext := w.localExt
-		if ext == "" {
-			ext = noteExtension(w.finalSystemTags)
+		if ext == "" || w.finalFormatChange {
+			if formatExt := formatExtension(w.finalFormat); formatExt != "" {
+				ext = formatExt
+			} else if ext == "" {
+				ext = ".txt"
+			}
 		}
 		targets = append(targets, target{w, stem, ext})
 	}
@@ -932,7 +1109,7 @@ func (e *Engine) assignFilenames(works map[string]*work) {
 	taken := make(map[string]bool, len(targets))
 	// Pass 1: keep an existing name when its stem still matches.
 	for _, t := range targets {
-		if t.w.localFilename != "" && e.nameStemMatches(e.cfg.LocalDir, t.w.localFilename, t.stem) {
+		if t.w.localFilename != "" && !t.w.finalFormatChange && e.nameStemMatches(e.cfg.LocalDir, t.w.localFilename, t.stem) {
 			t.w.finalFilename = t.w.localFilename
 			taken[e.names.Key(t.w.localFilename)] = true
 		}
@@ -951,16 +1128,6 @@ func (e *Engine) assignFilenames(works map[string]*work) {
 		taken[e.names.Key(name)] = true
 		t.w.finalFilename = name
 	}
-}
-
-// noteExtension picks the extension for a locally created note: notes the
-// server marks with the "markdown" system tag become .md files, everything else
-// becomes plain text.
-func noteExtension(systemTags []string) string {
-	if containsString(systemTags, "markdown") {
-		return ".md"
-	}
-	return ".txt"
 }
 
 // assignKeys makes sure every note that is going to be written has a server

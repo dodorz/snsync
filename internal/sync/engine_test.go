@@ -696,13 +696,16 @@ func TestConflictCreatesCopy(t *testing.T) {
 	}
 	fname := st.Filename
 
-	// Both sides change the same note.
+	// Both sides change the same note. The remote side drops the markdown tag
+	// in the same step, so the canonical note becomes plain text and its file
+	// is renamed to .txt along with the new title.
 	h.write(t, fname, "local edit")
 	h.srv.put(id, simperium.Note{Content: "remote edit"})
 	h.run(t)
 
-	// The canonical note keeps the remote version.
-	if got := h.body(t, "remote edit.md"); got != "remote edit" {
+	// The canonical note keeps the remote version, in the format the server
+	// now declares.
+	if got := h.body(t, "remote edit.txt"); got != "remote edit" {
 		t.Fatalf("canonical note should hold the remote edit, got %q", got)
 	}
 	// The local version survives as a separate note pushed to the server.
@@ -1225,9 +1228,9 @@ func TestTxtFileRoundTrips(t *testing.T) {
 	}
 }
 
-// Changing a note's markdown tag on the server must not rename an existing
-// local file.
-func TestRemoteMarkdownTagDoesNotRenameLocalFile(t *testing.T) {
+// Changing a note's markdown tag on the server changes the note's format, so
+// the local file follows it: .md becomes .txt and back again.
+func TestRemoteFormatChangeRenamesLocalFile(t *testing.T) {
 	h := newHarness(t)
 	h.srv.put("a", simperium.Note{Content: "body", SystemTags: []string{"markdown"}})
 	h.run(t)
@@ -1237,14 +1240,20 @@ func TestRemoteMarkdownTagDoesNotRenameLocalFile(t *testing.T) {
 
 	h.srv.put("a", simperium.Note{Content: "body"})
 	h.run(t)
-	if _, err := os.Stat(filepath.Join(h.dir, "body.md")); err != nil {
-		t.Fatalf("dropping the markdown tag renamed the file: %v", err)
+	if _, err := os.Stat(filepath.Join(h.dir, "body.txt")); err != nil {
+		t.Fatalf("dropping the markdown tag did not rename the file to .txt: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(h.dir, "body.md")); !os.IsNotExist(err) {
+		t.Fatal("the .md file was left behind")
 	}
 
 	h.srv.put("a", simperium.Note{Content: "body", SystemTags: []string{"markdown"}})
 	h.run(t)
 	if _, err := os.Stat(filepath.Join(h.dir, "body.md")); err != nil {
-		t.Fatalf("re-adding the markdown tag renamed the file: %v", err)
+		t.Fatalf("re-adding the markdown tag did not rename the file to .md: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(h.dir, "body.txt")); !os.IsNotExist(err) {
+		t.Fatal("the .txt file was left behind")
 	}
 }
 

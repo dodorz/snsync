@@ -21,6 +21,10 @@ type Rename struct {
 // (including a " (2)" uniquifier) is left alone, and so is the file's existing
 // extension: an existing file keeps being a .md, a .txt or whatever it is.
 //
+// Extensions are carried over as they are, so a local rename never changes a
+// note's format on the server; only renaming a file to .md or .txt by hand
+// does that (see format.go).
+//
 // Names are compared the way the local filesystem compares them, so a file whose
 // name only differs in case or Unicode composition is not renamed back and forth
 // forever, and two notes whose names would collide there get the " (2)"
